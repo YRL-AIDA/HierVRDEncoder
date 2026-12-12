@@ -14,6 +14,7 @@ from scripts.dataset import MAX_TOKENS, PageDataset, collate_pages, load_blocks
 from model.hiervr import HierVR, block_loss
 
 TEXT_MODEL = "cointegrated/rubert-tiny2"
+VISUAL_MODEL = "dinov2_vits14"
 DIM = 256
 TEMPERATURE = 0.07
 BATCH_PAGES = 32
@@ -23,21 +24,33 @@ SEED = 42
 
 
 def make_model(layout_dim):
-    backbone = AutoModel.from_pretrained(TEXT_MODEL)
-    model = HierVR(backbone, backbone.config.hidden_size, layout_dim, dim=DIM)
+    text_backbone = AutoModel.from_pretrained(TEXT_MODEL)
+    visual_backbone = torch.hub.load(
+        "facebookresearch/dinov2", VISUAL_MODEL, trust_repo=True
+    )
+    model = HierVR(
+        text_backbone,
+        text_backbone.config.hidden_size,
+        layout_dim,
+        visual_backbone,
+        visual_backbone.embed_dim,
+        dim=DIM,
+    )
     model.text.backbone.eval()
+    model.visual.backbone.eval()
     return model
 
 
 def run_epoch(model, loader, optimizer, device):
     model.train()
     model.text.backbone.eval()
-    totals = {"loss": 0.0, "text_layout": 0.0, "blocks_page": 0.0}
+    model.visual.backbone.eval()
+    totals = {}
     batches = 0
     for batch in loader:
         batch = {key: value.to(device) if torch.is_tensor(value) else value for key, value in batch.items()}
         losses = block_loss(model(batch), batch, TEMPERATURE)
-        loss = losses["text_layout"] + losses["blocks_page"]
+        loss = sum(losses.values())
         if optimizer is not None:
             optimizer.zero_grad()
             loss.backward()
@@ -45,11 +58,15 @@ def run_epoch(model, loader, optimizer, device):
                 [p for p in model.parameters() if p.requires_grad], 1.0
             )
             optimizer.step()
-        totals["loss"] += float(loss.detach())
-        totals["text_layout"] += float(losses["text_layout"].detach())
-        totals["blocks_page"] += float(losses["blocks_page"].detach())
+        totals["loss"] = totals.get("loss", 0.0) + float(loss.detach())
+        for name, value in losses.items():
+            totals[name] = totals.get(name, 0.0) + float(value.detach())
         batches += 1
     return {name: value / max(batches, 1) for name, value in totals.items()}
+
+
+def format_losses(values):
+    return ", ".join(f"{name} {value:.3f}" for name, value in values.items())
 
 
 def main():
@@ -78,17 +95,21 @@ def main():
         with torch.no_grad():
             val = run_epoch(model, val_loader, None, device)
         print(
-            f"эпоха {epoch}: train {train['loss']:.3f} "
-            f"(tl {train['text_layout']:.3f}, bp {train['blocks_page']:.3f}) | "
-            f"val {val['loss']:.3f} (tl {val['text_layout']:.3f}, bp {val['blocks_page']:.3f}) "
+            f"эпоха {epoch}: train {train['loss']:.3f} ({format_losses(train)}) | "
+            f"val {val['loss']:.3f} ({format_losses(val)}) "
             f"{time.perf_counter() - started:.0f}с"
         )
 
     OUT.parent.mkdir(parents=True, exist_ok=True)
-    trainable = {k: v for k, v in model.state_dict().items() if not k.startswith("text.backbone.")}
+    trainable = {
+        key: value
+        for key, value in model.state_dict().items()
+        if not key.startswith("text.backbone.") and not key.startswith("visual.backbone.")
+    }
     torch.save(
         {
             "text_model": TEXT_MODEL,
+            "visual_model": VISUAL_MODEL,
             "dim": DIM,
             "layout_dim": int(layout.shape[1]),
             "state_dict": trainable,

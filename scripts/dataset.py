@@ -2,16 +2,30 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pymupdf
 import torch
+import torchvision.transforms as T
+from PIL import Image
 from torch.utils.data import Dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "manifest"
+PDF_DIR = ROOT / "data/raw/ccpdf/pdfs"
 
 SEED = 42
 MAX_TOKENS = 128
 TRAIN_SHARE = 0.70
 VAL_SHARE = 0.15
+
+DPI = 150
+IMAGE_SIZE = 224
+IMAGE_TRANSFORM = T.Compose(
+    [
+        T.Resize((IMAGE_SIZE, IMAGE_SIZE), antialias=True),
+        T.ToTensor(),
+        T.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
+    ]
+)
 
 TEXT_TYPES = ("text", "heading", "list", "caption", "table", "index", "code", "footnote")
 BLOCK_TYPES = (
@@ -39,7 +53,6 @@ def assign_split(documents):
     for rank, pos in enumerate(order):
         name = "train" if rank < n_train else "val" if rank < n_val else "test"
         where[doc_ids[pos]] = name
-    print(documents)
     return documents["doc_id"].map(where).to_numpy()
 
 
@@ -111,28 +124,66 @@ def page_bounds(frame):
     return starts, ends
 
 
+def render_page(doc_id, page, dpi=DPI):
+    zoom = dpi / 72
+    with pymupdf.open(PDF_DIR / f"{doc_id}.pdf") as pdf:
+        pixmap = pdf[page - 1].get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False)
+        image = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+            pixmap.height, pixmap.width, pixmap.n
+        )
+    return image.copy()
+
+
+def crop_block(image, box, page_w, page_h):
+    height, width = image.shape[:2]
+    scale_x = width / page_w
+    scale_y = height / page_h
+    left = max(0, int(np.floor(box[0] * scale_x)))
+    top = max(0, int(np.floor(box[1] * scale_y)))
+    right = min(width, int(np.ceil(box[2] * scale_x)))
+    bottom = min(height, int(np.ceil(box[3] * scale_y)))
+    if right <= left or bottom <= top:
+        return Image.new("RGB", (IMAGE_SIZE, IMAGE_SIZE))
+    return Image.fromarray(image[top:bottom, left:right]).resize((IMAGE_SIZE, IMAGE_SIZE))
+
+
 class PageDataset(Dataset):
     def __init__(self, frame, layout, split=None):
         self.texts = frame["text"].to_numpy()
+        self.boxes = frame[["bbox_l", "bbox_t", "bbox_r", "bbox_b"]].to_numpy(np.float32)
         self.layout = layout
         self.pages = []
         starts, ends = page_bounds(frame)
+        doc_ids = frame["doc_id"].to_numpy()
         pages = frame["page"].to_numpy()
+        widths = frame["page_w"].to_numpy(np.float32)
+        heights = frame["page_h"].to_numpy(np.float32)
         splits = frame["split"].to_numpy()
         for start, end in zip(starts, ends):
             if split is not None and splits[start] != split:
                 continue
-            rows = np.arange(start, end)
-            self.pages.append((rows, int(pages[start])))
+            self.pages.append(
+                (
+                    np.arange(start, end),
+                    doc_ids[start],
+                    int(pages[start]),
+                    float(widths[start]),
+                    float(heights[start]),
+                )
+            )
 
     def __len__(self):
         return len(self.pages)
 
     def __getitem__(self, index):
-        rows, page = self.pages[index]
+        rows, doc_id, page, page_w, page_h = self.pages[index]
         return {
             "texts": self.texts[rows].tolist(),
             "layout": torch.from_numpy(self.layout[rows]),
+            "boxes": self.boxes[rows],
+            "image": render_page(doc_id, page),
+            "page_w": page_w,
+            "page_h": page_h,
             "page": page,
         }
 
@@ -140,11 +191,14 @@ class PageDataset(Dataset):
 def collate_pages(batch, tokenizer, max_length=MAX_TOKENS):
     texts = []
     layouts = []
+    crops = []
     page_of_block = []
     for number, sample in enumerate(batch):
         texts.extend(sample["texts"])
         layouts.append(sample["layout"])
         page_of_block.append(torch.full((len(sample["texts"]),), number, dtype=torch.long))
+        for box in sample["boxes"]:
+            crops.append(crop_block(sample["image"], box, sample["page_w"], sample["page_h"]))
     tokens = tokenizer(
         texts,
         padding=True,
@@ -156,6 +210,7 @@ def collate_pages(batch, tokenizer, max_length=MAX_TOKENS):
         "input_ids": tokens["input_ids"],
         "attention_mask": tokens["attention_mask"].bool(),
         "layout": torch.cat(layouts),
+        "pixel_values": torch.stack([IMAGE_TRANSFORM(crop) for crop in crops]),
         "page_of_block": torch.cat(page_of_block),
         "n_pages": len(batch),
     }

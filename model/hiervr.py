@@ -43,21 +43,49 @@ class LayoutEncoder(nn.Module):
         return F.normalize(self.layers(features), dim=-1)
 
 
-class HierVR(nn.Module):
-    def __init__(self, backbone, text_hidden, layout_features, dim=256):
+class VisualEncoder(nn.Module):
+    def __init__(self, backbone, hidden, dim):
         super().__init__()
-        self.text = TextEncoder(backbone, text_hidden, dim)
+        self.backbone = backbone
+        self.projection = nn.Sequential(nn.Linear(hidden, dim), nn.LayerNorm(dim))
+        for parameter in self.backbone.parameters():
+            parameter.requires_grad = False
+
+    def forward(self, pixel_values):
+        with torch.no_grad():
+            features = self.backbone(pixel_values)
+        return F.normalize(self.projection(features), dim=-1)
+
+
+class HierVR(nn.Module):
+    def __init__(
+        self,
+        text_backbone,
+        text_hidden,
+        layout_features,
+        visual_backbone,
+        visual_hidden,
+        dim=256,
+    ):
+        super().__init__()
+        self.text = TextEncoder(text_backbone, text_hidden, dim)
         self.layout = LayoutEncoder(layout_features, dim)
+        self.visual = VisualEncoder(visual_backbone, visual_hidden, dim)
 
     def forward(self, batch):
         text_embedding = self.text(batch["input_ids"], batch["attention_mask"])
         layout_embedding = self.layout(batch["layout"])
+        visual_embedding = self.visual(batch["pixel_values"])
         page_text = segment_mean(text_embedding, batch["page_of_block"], batch["n_pages"])
         return {
             "text": text_embedding,
             "layout": layout_embedding,
-            "page_text": page_text,
+            "visual": visual_embedding,
+            "page": page_text,
         }
+
+
+CHANNELS = ("text", "layout", "visual")
 
 
 def soft_contrastive(anchor, target, positive, temperature):
@@ -69,24 +97,20 @@ def soft_contrastive(anchor, target, positive, temperature):
 
 
 def block_loss(outputs, batch, temperature):
-    count = batch["n_pages"]
     device = batch["page_of_block"].device
     same_block = torch.eye(batch["page_of_block"].size(0), dtype=torch.bool, device=device)
-    page_onehot = F.one_hot(batch["page_of_block"], count).bool()
+    page_onehot = F.one_hot(batch["page_of_block"], batch["n_pages"]).bool()
 
-    text_to_layout = soft_contrastive(
-        outputs["text"], outputs["layout"], same_block, temperature
-    )
-    layout_to_text = soft_contrastive(
-        outputs["layout"], outputs["text"], same_block, temperature
-    )
-    text_to_page = soft_contrastive(
-        outputs["text"], outputs["page_text"], page_onehot, temperature
-    )
-    layout_to_page_text = soft_contrastive(
-        outputs["layout"], outputs["page_text"], page_onehot, temperature
-    )
+    cross_modal = []
+    for number, anchor in enumerate(CHANNELS):
+        for target in CHANNELS[number + 1 :]:
+            cross_modal.append(soft_contrastive(outputs[anchor], outputs[target], same_block, temperature))
+            cross_modal.append(soft_contrastive(outputs[target], outputs[anchor], same_block, temperature))
+    blocks_page = [
+        soft_contrastive(outputs[channel], outputs["page"], page_onehot, temperature)
+        for channel in CHANNELS
+    ]
     return {
-        "text_layout": 0.5 * (text_to_layout + layout_to_text),
-        "blocks_page": 0.5 * (text_to_page + layout_to_page_text),
+        "cross_modal": sum(cross_modal) / len(cross_modal),
+        "blocks_page": sum(blocks_page) / len(blocks_page),
     }
