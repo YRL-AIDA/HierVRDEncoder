@@ -73,16 +73,17 @@ class HierVR(nn.Module):
         self.visual = VisualEncoder(visual_backbone, visual_hidden, dim)
 
     def forward(self, batch):
-        text_embedding = self.text(batch["input_ids"], batch["attention_mask"])
-        layout_embedding = self.layout(batch["layout"])
-        visual_embedding = self.visual(batch["pixel_values"])
-        page_text = segment_mean(text_embedding, batch["page_of_block"], batch["n_pages"])
-        return {
-            "text": text_embedding,
-            "layout": layout_embedding,
-            "visual": visual_embedding,
-            "page": page_text,
+        embeddings = {
+            "text": self.text(batch["input_ids"], batch["attention_mask"]),
+            "layout": self.layout(batch["layout"]),
+            "visual": self.visual(batch["pixel_values"]),
         }
+        pages = [
+            segment_mean(embedding, batch["page_of_block"], batch["n_pages"])
+            for embedding in embeddings.values()
+        ]
+        page = F.normalize(sum(pages) / len(pages), dim=-1)
+        return {**embeddings, "page": page}
 
 
 CHANNELS = ("text", "layout", "visual")
